@@ -14,26 +14,35 @@ warnings.filterwarnings('ignore')
 os.makedirs('charts', exist_ok=True)
 
 def load(fn):
-    try: return pd.read_csv('data/'+fn)
-    except: return pd.read_csv('/mnt/user-data/uploads/'+fn)
+    from pathlib import Path
+    path = Path(os.environ.get('CHURN_DATA_DIR', 'data')) / fn
+    if not path.is_file():
+        raise FileNotFoundError(f"Missing {path}. Set CHURN_DATA_DIR to the snapshot directory.")
+    return pd.read_csv(path)
 
-rfm = load('rfm_modeling_snapshot.csv')
-intervention = load('intervention_history.csv')
+df = load('rfm_modeling_snapshot.csv')
+if df.empty or df['customer_id'].duplicated().any():
+    raise ValueError("Expected a non-empty snapshot with one row per customer")
 
-df = rfm.merge(intervention[['customer_id','last_campaign_received','manual_priority_bucket']], on='customer_id')
+# Equal feature values receive equal scores even when quantile edges tie.
+def quintile_score(values, higher_is_better=True):
+    values = pd.to_numeric(values, errors='raise')
+    if not np.isfinite(values).all():
+        raise ValueError(f"Non-finite values in {values.name}")
+    ranks = values.rank(method='average', ascending=higher_is_better)
+    return (((ranks - 0.5) / len(ranks) * 5).astype(int) + 1)
 
-# ── RFM Scoring ───────────────────────────────────────────────────────────────
-df['R_score'] = pd.qcut(df['recency_days'], q=5, labels=[5,4,3,2,1]).astype(int)
-df['F_score'] = pd.qcut(df['frequency_180d'].rank(method='first'), q=5, labels=[1,2,3,4,5]).astype(int)
+df['R_score'] = quintile_score(df['recency_days'], higher_is_better=False)
+df['F_score'] = quintile_score(df['frequency_180d'])
 M_clip = df['monetary_180d'].clip(upper=df['monetary_180d'].quantile(0.99))
-df['M_score'] = pd.qcut(M_clip.rank(method='first'), q=5, labels=[1,2,3,4,5]).astype(int)
+df['M_score'] = quintile_score(M_clip)
 df['RFM_total'] = df['R_score'] + df['F_score'] + df['M_score']
 
 # ── Additional Signals ────────────────────────────────────────────────────────
 df['high_return'] = (df['return_rate_180d'] > 0.4).astype(int)
 df['has_tickets'] = (df['ticket_count_90d'] > 0).astype(int)
 df['discount_dependent'] = (df['avg_discount_pct_180d'] > 0.4).astype(int)
-df['loyalty_enrolled'] = (~df['loyalty_tier'].isna() & (df['loyalty_tier'] != 'None')).astype(int)
+df['loyalty_enrolled'] = (~df['loyalty_tier'].isna() & (~df['loyalty_tier'].isin(['None', 'Not Enrolled']))).astype(int)
 
 # ── Segment Assignment ────────────────────────────────────────────────────────
 def segment(row):
